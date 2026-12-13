@@ -1,12 +1,13 @@
 /* Papee Sales CRM — app.js (vanilla JS, ไม่ต้อง build) */
+/* build: 2026-12-13 · products-v1 (เพิ่มหน้าจัดการสินค้า) */
 const API = (window.PAPEE_API_URL || '').trim();
-const IDC = { shops: 'shop_id', visits: 'visit_id', orders: 'order_id', appts: 'appt_id' };
-const PREFIX = { shops: 'shp', visits: 'vis', orders: 'ord', appts: 'apt' };
+const IDC = { shops: 'shop_id', visits: 'visit_id', orders: 'order_id', appts: 'appt_id', products: 'product_id' };
+const PREFIX = { shops: 'shp', visits: 'vis', orders: 'ord', appts: 'apt', products: 'prd' };
 
 const S = {
   pin: null, user: null, screen: 'dash', weekOff: 0,
-  data: { shops: [], visits: [], orders: [], appts: [], settings: {} },
-  filter: { q: '', zone: '', status: '' },
+  data: { shops: [], visits: [], orders: [], appts: [], products: [], settings: {} },
+  filter: { q: '', zone: '', status: '', pq: '', pcat: '' },
   pending: [], sync: 'idle'
 };
 
@@ -88,15 +89,26 @@ function loadLocal() {
   try {
     const raw = localStorage.getItem('papee_v1'); if (!raw) return false;
     const o = JSON.parse(raw);
-    S.pin = o.pin; S.user = o.user; S.data = o.data || S.data; S.pending = o.pending || [];
+    S.pin = o.pin; S.user = o.user; S.data = normalizeData(o.data); S.pending = o.pending || [];
     return !!(S.pin && S.user);
   } catch (e) { return false; }
+}
+/* กันแคชเก่าที่ยังไม่มีคีย์ products */
+function normalizeData(d) {
+  const base = { shops: [], visits: [], orders: [], appts: [], products: [], settings: {} };
+  const out = Object.assign(base, d || {});
+  ['shops', 'visits', 'orders', 'appts', 'products'].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
+  if (!out.settings) out.settings = {};
+  return out;
 }
 
 /* ---------------- data helpers ---------------- */
 const shopById = (id) => S.data.shops.find((s) => s.shop_id === id);
 const ordersOf = (id) => S.data.orders.filter((o) => o.shop_id === id)
   .sort((a, b) => String(a.order_date).localeCompare(String(b.order_date)));
+const visitsOf = (id) => S.data.visits.filter((v) => v.shop_id === id)
+  .sort((a, b) => String(b.visit_date).localeCompare(String(a.visit_date)));
+
 const apptsOf = (id) => S.data.appts.filter((a) => a.shop_id === id && a.status !== 'cancelled')
   .sort((a, b) => String(a.appt_date).localeCompare(String(b.appt_date)));
 const liveAppts = () => S.data.appts.filter((a) => a.status !== 'cancelled');
@@ -172,7 +184,7 @@ async function pull(silent) {
   try {
     const r = await api({ action: 'pull' });
     if (!r.ok) throw new Error(r.error || 'โหลดไม่สำเร็จ');
-    S.user = r.user; S.data = r.data;
+    S.user = r.user; S.data = normalizeData(r.data);
     if (S.pending.length) S.pending.forEach(applyLocal);   // งานที่ยังไม่ซิงก์ต้องไม่หาย
     saveLocal(); setSync('ok');
     if (!silent) render();
@@ -198,6 +210,7 @@ function shell(inner) {
   <div class="nav">
     ${navBtn('dash', '📊', 'ภาพรวม')}
     ${navBtn('shops', '🏪', 'ร้านค้า')}
+    ${navBtn('products', '📦', 'สินค้า')}
     ${navBtn('appts', '🗓', 'นัดหมาย')}
     ${navBtn('visit', '✍️', 'เยี่ยม')}
     ${navBtn('orders', '🧾', 'ออเดอร์')}
@@ -291,6 +304,7 @@ function shopItem(s) {
     <div style="flex:1" data-act="editShop" data-id="${s.shop_id}">
       <div class="t">${esc(s.name)}</div>
       <div class="s">${esc(s.market || '')}${s.zone ? ' · ' + esc(s.zone) : ''} · <span class="mono">${orders.length}</span> ออเดอร์
+        · เยี่ยม <span class="mono">${visitsOf(s.shop_id).length}</span> ครั้ง
         ${last ? ' · ล่าสุด ' + thDate(last.order_date) : ' · ยังไม่เคยสั่ง'}</div>
     </div>
     <span class="tag ${st}">${st}</span>
@@ -373,6 +387,140 @@ function viewOrders() {
   </div>`;
 }
 
+/* ---------------- products (จัดการสินค้า) ---------------- */
+const productById = (id) => S.data.products.find((p) => p.product_id === id);
+const num = (v) => { const n = Number(String(v == null ? '' : v).replace(/,/g, '')); return isFinite(n) ? n : 0; };
+function pMargin(cost, price) {
+  const c = num(cost), p = num(price);
+  return (p > 0 && c > 0) ? ((p - c) / p) * 100 : null;
+}
+function pPerKg(price, weight_g) {
+  const p = num(price), w = num(weight_g);
+  return (p > 0 && w > 0) ? p / (w / 1000) : null;
+}
+function bandOf(pct) { if (pct == null) return 'N'; return pct >= 30 ? 'A' : pct >= 20 ? 'P' : 'X'; }
+function pctText(pct) { return pct == null ? '—' : pct.toFixed(1) + '%'; }
+
+function viewProducts() {
+  const f = S.filter;
+  let list = S.data.products.slice();
+  if (f.pq) {
+    const q = f.pq.toLowerCase();
+    list = list.filter((p) => [p.name, p.code, p.category, p.pack_label]
+      .join(' ').toLowerCase().indexOf(q) >= 0);
+  }
+  if (f.pcat) list = list.filter((p) => String(p.category || '') === f.pcat);
+  list.sort((a, b) => String(a.category || '').localeCompare(String(b.category || ''))
+    || String(a.name || '').localeCompare(String(b.name || '')));
+
+  const cats = S.data.settings.product_categories || [];
+  const all = S.data.products;
+  const active = all.filter((p) => String(p.status || 'active') !== 'inactive').length;
+  const margins = all.map((p) => pMargin(p.cost, p.price_dealer)).filter((v) => v != null);
+  const avg = margins.length ? margins.reduce((a, b) => a + b, 0) / margins.length : null;
+  const missing = all.filter((p) => !num(p.cost) || !num(p.price_dealer)).length;
+
+  return `
+  <div class="kpi">
+    <div class="b"><b>${all.length}</b><span>SKU ทั้งหมด</span></div>
+    <div class="b"><b>${active}</b><span>ใช้งานอยู่</span></div>
+    <div class="b"><b>${pctText(avg)}</b><span>กำไรขั้นต้นเฉลี่ย (ส่ง)</span></div>
+    <div class="b"><b${missing ? ' style="color:var(--red)"' : ''}>${missing}</b><span>ยังไม่ใส่ราคา</span></div>
+  </div>
+
+  <div class="row" style="margin:12px 0 0">
+    <input placeholder="ค้นหา ชื่อ / รหัส / ขนาด" value="${esc(f.pq)}" data-act="psearch">
+  </div>
+  <div class="row" style="margin:8px 0">
+    <select data-act="fcat"><option value="">ทุกหมวด</option>
+      ${cats.map((c) => `<option ${f.pcat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+    </select>
+    <button class="btn mini" data-act="addProduct">+ สินค้า</button>
+  </div>
+  <div class="list">
+    ${list.length ? list.map((p) => productItem(p)).join('') : '<div class="empty">ยังไม่มีสินค้า — เริ่มเพิ่มรายการแรก</div>'}
+  </div>
+  <div class="hint">แสดง ${list.length} จาก ${all.length} SKU · แตะที่รายการเพื่อแก้ไขราคา/ต้นทุน</div>`;
+}
+
+function productItem(p) {
+  const m = pMargin(p.cost, p.price_dealer);
+  const band = bandOf(m);
+  const inactive = String(p.status || 'active') === 'inactive';
+  const bits = [];
+  if (p.pack_label) bits.push(esc(p.pack_label));
+  if (num(p.weight_g)) bits.push(`${money(num(p.weight_g))} ก.`);
+  if (num(p.cost)) bits.push(`ต้นทุน ${money(num(p.cost))}฿`);
+  if (num(p.price_dealer)) bits.push(`ส่ง ${money(num(p.price_dealer))}฿`);
+  if (num(p.price_retail)) bits.push(`ปลีก ${money(num(p.price_retail))}฿`);
+  return `<div class="item">
+    <div style="flex:1" data-act="editProduct" data-id="${p.product_id}">
+      <div class="t">${esc(p.name)}${p.code ? ` <span class="tag">${esc(p.code)}</span>` : ''}</div>
+      <div class="s">${bits.join(' · ') || 'ยังไม่มีข้อมูลราคา'}</div>
+    </div>
+    <span class="tag ${inactive ? 'N' : band}">${inactive ? 'ปิด' : pctText(m)}</span>
+  </div>`;
+}
+
+function productForm(p) {
+  p = p || {};
+  const cats = S.data.settings.product_categories || [];
+  const opt = (arr, v) => arr.map((x) => `<option ${String(v) === String(x) ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  const m = pMargin(p.cost, p.price_dealer);
+  return `
+  <div class="h"><b>${p.product_id ? 'แก้ไขสินค้า' : 'เพิ่มสินค้าใหม่'}</b><button class="x" data-act="close">✕</button></div>
+  <label>ชื่อสินค้า *</label><input id="p_name" value="${esc(p.name || '')}" placeholder="เช่น หมูยอก้อน Ultra Smooth">
+  <div class="grid2">
+    <div><label>รหัส SKU</label><input id="p_code" value="${esc(p.code || '')}" placeholder="เช่น MY-KN-245"></div>
+    <div><label>หมวดหมู่</label><select id="p_cat">${opt([''].concat(cats), p.category)}</select></div>
+  </div>
+  <div class="grid2">
+    <div><label>ขนาดแพ็ค (ข้อความ)</label><input id="p_pack" value="${esc(p.pack_label || '')}" placeholder="เช่น ก้อน 245 ก."></div>
+    <div><label>น้ำหนัก (ก.)</label><input id="p_w" inputmode="numeric" value="${esc(p.weight_g || '')}" data-act="pcalc"></div>
+  </div>
+  <div class="grid2">
+    <div><label>จำนวนแพ็ค/ลัง</label><input id="p_upc" inputmode="numeric" value="${esc(p.units_per_case || '')}"></div>
+    <div><label>ขั้นต่ำสั่ง (แพ็ค)</label><input id="p_min" inputmode="numeric" value="${esc(p.min_order_qty || '')}"></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:14px 0 4px">ราคา (ต่อแพ็ค)</h3>
+  <div class="grid2">
+    <div><label>ต้นทุน</label><input id="p_cost" inputmode="decimal" value="${esc(p.cost || '')}" data-act="pcalc"></div>
+    <div><label>ราคาส่ง (ดีลเลอร์)</label><input id="p_dealer" inputmode="decimal" value="${esc(p.price_dealer || '')}" data-act="pcalc"></div>
+  </div>
+  <div class="grid2">
+    <div><label>ราคาร้านอาหาร</label><input id="p_rest" inputmode="decimal" value="${esc(p.price_restaurant || '')}" data-act="pcalc"></div>
+    <div><label>ราคาปลีก</label><input id="p_retail" inputmode="decimal" value="${esc(p.price_retail || '')}" data-act="pcalc"></div>
+  </div>
+  <div id="pcalc" class="hint" style="margin:6px 0 2px">${pcalcHtml(p)}</div>
+
+  <div class="grid2">
+    <div><label>อายุสินค้า (วัน)</label><input id="p_shelf" inputmode="numeric" value="${esc(p.shelf_life_days || '')}"></div>
+    <div><label>สถานะ</label><select id="p_status">
+      <option value="active" ${String(p.status || 'active') === 'active' ? 'selected' : ''}>ใช้งาน</option>
+      <option value="inactive" ${p.status === 'inactive' ? 'selected' : ''}>ปิด (เลิกขาย)</option>
+    </select></div>
+  </div>
+  <label>หมายเหตุ</label><textarea id="p_note" placeholder="เช่น ต้องสั่งล่วงหน้า 2 วัน / ลูกค้าชอบแบบเผ็ด">${esc(p.note || '')}</textarea>
+  <div class="f">
+    ${p.product_id ? `<button class="btn danger" data-act="delProduct" data-id="${p.product_id}">ลบสินค้า</button>` : ''}
+    <button class="btn" data-act="saveProduct" data-id="${p.product_id || ''}">บันทึก</button>
+  </div>`;
+}
+
+function pcalcHtml(p) {
+  const cost = num(p.cost), dealer = num(p.price_dealer), rest = num(p.price_restaurant), retail = num(p.price_retail);
+  const m = (x) => pMargin(cost, x);
+  const kg = pPerKg(dealer, p.weight_g);
+  const parts = [
+    `กำไรส่ง <b>${dealer ? money(dealer - cost) + '฿' : '—'}</b> (${pctText(m(dealer))})`,
+    `ร้านอาหาร <b>${rest ? pctText(m(rest)) : '—'}</b>`,
+    `ปลีก <b>${retail ? pctText(m(retail)) : '—'}</b>`,
+    `ราคาส่ง/กก. <b>${kg ? money(Math.round(kg)) + '฿' : '—'}</b>`
+  ];
+  return parts.join(' · ');
+}
+
 /* ---------------- modal ---------------- */
 function openSheet(html) {
   let w = $('#sheetwrap');
@@ -390,12 +538,47 @@ function closeSheet() {
   const w = $('#sheetwrap'); if (w) w.classList.remove('on');
 }
 
+
+function historyBlock(shopId) {
+  const vs = visitsOf(shopId);
+  const os = ordersOf(shopId).slice().reverse();
+  const total = os.reduce((a, o) => a + Number(o.amount || 0), 0);
+  const lastV = vs[0];
+  return `
+  <div class="hist">
+    <div class="kpi" style="margin:2px 0 10px">
+      <div class="b"><b>${vs.length}</b><span>ครั้งที่เยี่ยม</span></div>
+      <div class="b"><b>${os.length}</b><span>ออเดอร์</span></div>
+      <div class="b"><b>${money(total)}</b><span>ยอดรวม (บาท)</span></div>
+      <div class="b"><b>${lastV ? thDate(lastV.visit_date) : '—'}</b><span>เยี่ยมล่าสุด</span></div>
+    </div>
+    <h3 style="font-size:13px;margin:4px 0 6px">ประวัติการเยี่ยม (${vs.length})</h3>
+    ${vs.length ? vs.map((v) => `<div class="item" style="margin-bottom:6px" data-act="editVisit" data-id="${v.visit_id}" data-shop="${shopId}">
+        <div style="flex:1">
+          <div class="t">${thDate(v.visit_date)} · ${esc(resultLabel(v.result))}</div>
+          <div class="s">${v.note ? esc(v.note) : '—'}${v.next_visit_date ? ' · นัดต่อ ' + thDate(v.next_visit_date) : ''}${v.by ? ' · ' + esc(v.by) : ''}</div>
+        </div>
+        <span class="tag">แก้</span>
+      </div>`).join('') : '<div class="empty">ยังไม่เคยเยี่ยมร้านนี้</div>'}
+    <h3 style="font-size:13px;margin:10px 0 6px">ออเดอร์ (${os.length})</h3>
+    ${os.length ? os.map((o) => `<div class="item" style="margin-bottom:6px" data-act="editOrder" data-id="${o.order_id}">
+        <div style="flex:1">
+          <div class="t">ครั้งที่ ${esc(o.seq || '?')} · ${money(o.qty)} ก้อน</div>
+          <div class="s">${thDate(o.order_date)} · <b>${money(o.amount)} ฿</b>${o.note ? ' · ' + esc(o.note) : ''}</div>
+        </div>
+        <span class="tag">แก้</span>
+      </div>`).join('') : '<div class="empty">ยังไม่มีออเดอร์</div>'}
+    <button class="btn ghost" style="margin-top:8px" data-act="visitShop" data-id="${shopId}">+ บันทึกการเยี่ยมรอบใหม่</button>
+  </div>`;
+}
+
 function shopForm(s) {
   s = s || {};
   const opt = (arr, v) => arr.map((x) => `<option ${String(v) === x ? 'selected' : ''}>${x}</option>`).join('');
   const zones = S.data.settings.zones || [];
   return `
   <div class="h"><b>${s.shop_id ? 'แก้ไขร้าน' : 'เพิ่มร้านใหม่'}</b><button class="x" data-act="close">✕</button></div>
+  ${s.shop_id ? historyBlock(s.shop_id) : ''}
   <label>ชื่อร้าน *</label><input id="f_name" value="${esc(s.name || '')}">
   <div class="grid2">
     <div><label>ตลาด/พื้นที่</label><input id="f_market" value="${esc(s.market || '')}"></div>
@@ -474,19 +657,26 @@ function orderForm(o, presetShop) {
   </div>`;
 }
 
-function visitForm(shopId) {
+function visitForm(shopId, v) {
+  v = v || {};
   const s = shopById(shopId);
+  const isEdit = !!v.visit_id;
   return `
-  <div class="h"><b>เยี่ยม: ${esc(s ? s.name : '')}</b><button class="x" data-act="close">✕</button></div>
+  <div class="h"><b>${isEdit ? 'แก้ไขการเยี่ยม' : 'เยี่ยม: ' + esc(s ? s.name : '')}</b><button class="x" data-act="close">✕</button></div>
   <div class="grid2">
-    <div><label>วันที่</label><input id="v_date" type="date" value="${today()}"></div>
+    <div><label>วันที่</label><input id="v_date" type="date" value="${esc(v.visit_date || today())}"></div>
     <div><label>ผลการเยี่ยม</label><select id="v_result">
-      <option value="order">สั่งของ</option><option value="no_order">ยังไม่สั่ง</option><option value="closed">ปิด/ไม่เอา</option>
+      ${[['order','สั่งของ'],['no_order','ยังไม่สั่ง'],['closed','ปิด/ไม่เอา']].map(([k,l]) =>
+        `<option value="${k}" ${v.result === k ? 'selected' : ''}>${l}</option>`).join('')}
     </select></div>
   </div>
-  <label>บันทึก</label><textarea id="v_note" placeholder="ปัญหาที่เจอ / สิ่งที่ตกลง"></textarea>
-  <label>นัดครั้งถัดไป (ถ้ามี)</label><input id="v_next" type="date">
-  <div class="f"><button class="btn" data-act="saveVisit" data-id="${shopId}">บันทึกการเยี่ยม</button></div>`;
+  <label>บันทึก (ไปทำอะไร ผลเป็นอย่างไร)</label>
+  <textarea id="v_note" placeholder="เช่น เสนอราคาใหม่ เจ้าของขอคิดดูก่อน / ส่งของ 10 ก้อน">${esc(v.note || '')}</textarea>
+  <label>นัดครั้งถัดไป (ถ้ามี)</label><input id="v_next" type="date" value="${esc(v.next_visit_date || '')}">
+  <div class="f">
+    ${isEdit ? `<button class="btn danger" data-act="delVisit" data-id="${v.visit_id}">ลบ</button>` : ''}
+    <button class="btn" data-act="saveVisit" data-shop="${shopId}" data-visit="${v.visit_id || ''}">บันทึก</button>
+  </div>`;
 }
 
 /* ---------------- actions ---------------- */
@@ -521,6 +711,37 @@ const ACT = {
     if (!confirm('ลบร้านนี้? (ออเดอร์/นัดที่เกี่ยวข้องจะยังอยู่)')) return;
     closeSheet();
     await commit([{ table: 'shops', action: 'delete', id: el.dataset.id }]);
+    toast('ลบแล้ว');
+  },
+
+  /* ---- สินค้า ---- */
+  addProduct: () => openSheet(productForm(null)),
+  editProduct: (el) => openSheet(productForm(productById(el.dataset.id))),
+  saveProduct: async (el) => {
+    const g = (id) => ($('#' + id) ? $('#' + id).value.trim() : '');
+    const name = g('p_name');
+    if (!name) return toast('ต้องใส่ชื่อสินค้า');
+    const existing = el.dataset.id ? productById(el.dataset.id) : null;
+    const nz = (v) => (v === '' ? '' : Number(String(v).replace(/,/g, '')) || 0);
+    const row = Object.assign({}, existing || {}, {
+      product_id: el.dataset.id || '',
+      name, code: g('p_code'), category: g('p_cat'),
+      pack_label: g('p_pack'), weight_g: nz(g('p_w')),
+      units_per_case: nz(g('p_upc')), min_order_qty: nz(g('p_min')),
+      cost: nz(g('p_cost')), price_dealer: nz(g('p_dealer')),
+      price_restaurant: nz(g('p_rest')), price_retail: nz(g('p_retail')),
+      shelf_life_days: nz(g('p_shelf')), status: g('p_status') || 'active',
+      note: g('p_note')
+    });
+    if (!row.product_id) row.product_id = PREFIX.products + '_' + Date.now().toString(36);
+    closeSheet();
+    await commit([{ table: 'products', action: 'upsert', row }]);
+    toast('บันทึกสินค้าแล้ว');
+  },
+  delProduct: async (el) => {
+    if (!confirm('ลบสินค้านี้?')) return;
+    closeSheet();
+    await commit([{ table: 'products', action: 'delete', id: el.dataset.id }]);
     toast('ลบแล้ว');
   },
 
@@ -577,43 +798,56 @@ const ACT = {
     await commit([{ table: 'orders', action: 'delete', id: el.dataset.id }]);
   },
 
+  visitShop: (el) => openSheet(visitForm(el.dataset.id)),
+  editVisit: (el) => openSheet(visitForm(el.dataset.shop, S.data.visits.find((v) => v.visit_id === el.dataset.id))),
+  delVisit: async (el) => {
+    if (!confirm('ลบการเยี่ยมครั้งนี้?')) return;
+    closeSheet();
+    await commit([{ table: 'visits', action: 'delete', id: el.dataset.id }]);
+    toast('ลบแล้ว');
+  },
   saveVisit: async (el) => {
     const g = (id) => ($('#' + id) ? $('#' + id).value : '');
-    const shopId = el.dataset.id;
+    const shopId = el.dataset.shop;
+    const visitId = el.dataset.visit || '';
+    const existing = visitId ? S.data.visits.find((v) => v.visit_id === visitId) : null;
+    const newId = (pre) => pre + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
     const ops = [{
       table: 'visits', action: 'upsert',
       row: {
-        visit_id: PREFIX.visits + '_' + Date.now().toString(36),
-        shop_id: shopId, visit_date: g('v_date'), result: g('v_result'),
-        note: g('v_note').trim(), next_visit_date: g('v_next') || '', by: S.user
+        visit_id: visitId || newId(PREFIX.visits),
+        shop_id: shopId,
+        visit_date: g('v_date'),
+        result: g('v_result'),
+        note: g('v_note').trim(),
+        next_visit_date: g('v_next') || '',
+        by: (existing && existing.by) || S.user
       }
     }];
-    if (g('v_next')) {
+    if (!visitId && g('v_next')) {
       ops.push({
         table: 'appts', action: 'upsert',
         row: {
-          appt_id: PREFIX.appts + '_' + (Date.now() + 1).toString(36),
-          shop_id: shopId, appt_date: g('v_next'), slot: 'เช้า', purpose: 'ติดตาม',
-          status: 'planned', note: 'นัดจากการเยี่ยม', by: S.user
+          appt_id: newId(PREFIX.appts), shop_id: shopId, appt_date: g('v_next'), slot: 'เช้า',
+          purpose: 'ติดตาม', status: 'planned', note: 'นัดจากการเยี่ยม', by: S.user
         }
       });
     }
-    const res = g('v_result');
-    if (res === 'order') {
+    if (!visitId && g('v_result') === 'order') {
       const sum = prompt('ยอดออเดอร์ครั้งนี้ (บาท) — เว้นว่างถ้ายังไม่รู้', '');
       ops.push({
         table: 'orders', action: 'upsert',
         row: {
-          order_id: PREFIX.orders + '_' + (Date.now() + 2).toString(36),
-          shop_id: shopId, order_date: g('v_date'), seq: ordersOf(shopId).length + 1,
-          qty: 0, amount: Number(sum || 0), note: 'จากบันทึกการเยี่ยม', by: S.user
+          order_id: newId(PREFIX.orders), shop_id: shopId, order_date: g('v_date'),
+          seq: ordersOf(shopId).length + 1, qty: 0,
+          amount: Number(sum || 0), note: 'จากบันทึกการเยี่ยม', by: S.user
         }
       });
     }
     closeSheet();
     await commit(ops);
-    toast('บันทึกการเยี่ยมแล้ว');
-    S.screen = 'dash'; render();
+    toast(existing ? 'แก้ไขการเยี่ยมแล้ว' : 'บันทึกการเยี่ยมแล้ว');
+    if (!existing) { S.screen = 'dash'; render(); }
   }
 };
 
@@ -632,6 +866,19 @@ document.addEventListener('input', (e) => {
   if (!el.dataset) return;
   if (el.dataset.act === 'search') { S.filter.q = el.value; render();
     const again = $('input[data-act="search"]'); if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); } }
+  if (el.dataset.act === 'psearch') {
+    S.filter.pq = el.value; render();
+    const again = $('input[data-act="psearch"]'); if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+  }
+  if (el.dataset.act === 'pcalc') {
+    const box = $('#pcalc');
+    const val = (id) => ($('#' + id) ? $('#' + id).value : '');
+    if (box) box.innerHTML = pcalcHtml({
+      cost: val('p_cost'), price_dealer: val('p_dealer'),
+      price_restaurant: val('p_rest'), price_retail: val('p_ret'),
+      weight_g: val('p_w')
+    });
+  }
   if (el.dataset.act === 'vsearch') {
     const q = el.value.trim().toLowerCase();
     const box = $('#vlist'); if (!box) return;
@@ -646,6 +893,7 @@ document.addEventListener('change', (e) => {
   const el = e.target;
   if (el.dataset.act === 'fzone') { S.filter.zone = el.value; render(); }
   if (el.dataset.act === 'fstat') { S.filter.status = el.value; render(); }
+  if (el.dataset.act === 'fcat') { S.filter.pcat = el.value; render(); }
   if (el.dataset.act === 'pickShop') { openSheet(visitForm(el.value)); }
 });
 
@@ -659,6 +907,7 @@ function render() {
   let inner = '';
   if (S.screen === 'dash') inner = viewDash();
   else if (S.screen === 'shops') inner = viewShops();
+  else if (S.screen === 'products') inner = viewProducts();
   else if (S.screen === 'appts') inner = viewAppts();
   else if (S.screen === 'visit') inner = viewVisit();
   else if (S.screen === 'orders') inner = viewOrders();
