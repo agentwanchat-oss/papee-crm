@@ -1,13 +1,14 @@
 /* Papee Sales CRM — app.js (vanilla JS, ไม่ต้อง build) */
-/* build: 2026-12-13 · products-v1 (เพิ่มหน้าจัดการสินค้า) */
+/* build: 2026-12-18 · order-items-v1 (รายการสินค้าในบิล + ราคาพิเศษ + ส่วนลดท้ายบิล + ของแถม) */
 const API = (window.PAPEE_API_URL || '').trim();
-const IDC = { shops: 'shop_id', visits: 'visit_id', orders: 'order_id', appts: 'appt_id', products: 'product_id' };
-const PREFIX = { shops: 'shp', visits: 'vis', orders: 'ord', appts: 'apt', products: 'prd' };
+const IDC = { shops: 'shop_id', visits: 'visit_id', orders: 'order_id', appts: 'appt_id', products: 'product_id', order_items: 'order_item_id' };
+const PREFIX = { shops: 'shp', visits: 'vis', orders: 'ord', appts: 'apt', products: 'prd', order_items: 'oit' };
 
 const S = {
   pin: null, user: null, screen: 'dash', weekOff: 0,
-  data: { shops: [], visits: [], orders: [], appts: [], products: [], settings: {} },
+  data: { shops: [], visits: [], orders: [], appts: [], products: [], order_items: [], settings: {} },
   filter: { q: '', zone: '', status: '', pq: '', pcat: '' },
+  draft: null,
   pending: [], sync: 'idle'
 };
 
@@ -95,9 +96,9 @@ function loadLocal() {
 }
 /* กันแคชเก่าที่ยังไม่มีคีย์ products */
 function normalizeData(d) {
-  const base = { shops: [], visits: [], orders: [], appts: [], products: [], settings: {} };
+  const base = { shops: [], visits: [], orders: [], appts: [], products: [], order_items: [], settings: {} };
   const out = Object.assign(base, d || {});
-  ['shops', 'visits', 'orders', 'appts', 'products'].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
+  ['shops', 'visits', 'orders', 'appts', 'products', 'order_items'].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
   if (!out.settings) out.settings = {};
   return out;
 }
@@ -369,6 +370,14 @@ function resultLabel(r) {
   return ({ order: 'สั่งของ', no_order: 'ยังไม่สั่ง', closed: 'ปิด/ไม่เอา' })[r] || r || '-';
 }
 
+function orderItemsLine(o) {
+  const its = (S.data.order_items || []).filter((i) => i.order_id === o.order_id);
+  if (!its.length) return '';
+  const parts = its.slice(0, 3).map((i) => (String(i.is_free) === 'true' ? '🎁 ' : '') + esc(i.name || '?') + ' ×' + money(num(i.qty)));
+  if (its.length > 3) parts.push('+' + (its.length - 3));
+  return parts.join(' · ');
+}
+
 function viewOrders() {
   const list = S.data.orders.slice().sort((a, b) => String(b.order_date).localeCompare(String(a.order_date))).slice(0, 40);
   return `
@@ -379,7 +388,8 @@ function viewOrders() {
       return `<div class="item">
         <div style="flex:1" data-act="editOrder" data-id="${o.order_id}">
           <div class="t">${esc(s.name || '?')} <span class="tag">ครั้งที่ ${esc(o.seq || '?')}</span></div>
-          <div class="s">${thDate(o.order_date)} · ${money(o.qty)} ก้อน · <b>${money(o.amount)} ฿</b></div>
+          ${orderItemsLine(o) ? `<div class="s">${orderItemsLine(o)}</div>` : ''}
+          <div class="s">${thDate(o.order_date)} · ${money(o.qty)} ห่อ${num(o.discount_bill) ? ' · ลด ' + money(o.discount_bill) + '฿' : ''} · <b>${money(o.amount)} ฿</b></div>
         </div>
         <button class="btn mini ghost" data-act="editOrder" data-id="${o.order_id}">แก้</button>
       </div>`;
@@ -563,8 +573,9 @@ function historyBlock(shopId) {
     <h3 style="font-size:13px;margin:10px 0 6px">ออเดอร์ (${os.length})</h3>
     ${os.length ? os.map((o) => `<div class="item" style="margin-bottom:6px" data-act="editOrder" data-id="${o.order_id}">
         <div style="flex:1">
-          <div class="t">ครั้งที่ ${esc(o.seq || '?')} · ${money(o.qty)} ก้อน</div>
-          <div class="s">${thDate(o.order_date)} · <b>${money(o.amount)} ฿</b>${o.note ? ' · ' + esc(o.note) : ''}</div>
+          <div class="t">ครั้งที่ ${esc(o.seq || '?')} · ${money(o.qty)} ห่อ</div>
+          ${orderItemsLine(o) ? `<div class="s">${orderItemsLine(o)}</div>` : ''}
+          <div class="s">${thDate(o.order_date)} · <b>${money(o.amount)} ฿</b>${num(o.discount_bill) ? ' · ลด ' + money(o.discount_bill) + '฿' : ''}${o.note ? ' · ' + esc(o.note) : ''}</div>
         </div>
         <span class="tag">แก้</span>
       </div>`).join('') : '<div class="empty">ยังไม่มีออเดอร์</div>'}
@@ -638,22 +649,93 @@ function apptForm(a, presetShop) {
   </div>`;
 }
 
+/* ---------------- order form helpers (v2: รายการสินค้า) ---------------- */
+function orderItemsOf(orderId) {
+  return (S.data.order_items || []).filter((i) => i.order_id === orderId);
+}
+function newOrderDraft(o) {
+  o = o || {};
+  const items = orderItemsOf(o.order_id).map((i) => ({
+    product_id: i.product_id || '',
+    qty: num(i.qty) || '',
+    unit_price: (String(i.is_free) === 'true') ? '' : (num(i.unit_price) || ''),
+    free: String(i.is_free) === 'true'
+  }));
+  return { order: o, items, discount: num(o.discount_bill) || '' };
+}
+function oSyncDraft() {
+  const d = S.draft; if (!d) return;
+  const rows = document.querySelectorAll('#olines .oline');
+  if (rows.length) {
+    d.items = Array.prototype.map.call(rows, (div) => ({
+      product_id: (div.querySelector('[data-f="pid"]') || {}).value || '',
+      qty: (div.querySelector('[data-f="qty"]') || {}).value || '',
+      unit_price: (div.querySelector('[data-f="price"]') || {}).value || '',
+      free: !!((div.querySelector('[data-f="free"]') || {}).checked)
+    }));
+  }
+  const disc = $('#o_disc'); if (disc) d.discount = disc.value || '';
+}
+function oTotals(d) {
+  d = d || { items: [], discount: 0 };
+  let sub = 0, qty = 0;
+  (d.items || []).forEach((it) => {
+    if (!it.free && it.product_id) sub += num(it.qty) * num(it.unit_price);
+    qty += num(it.qty);
+  });
+  const disc = num(d.discount);
+  return { sub: sub, qty: qty, disc: disc, net: Math.max(0, sub - disc), n: (d.items || []).length };
+}
+function oTotalsText(d) {
+  const t = oTotals(d);
+  return `รวม ${t.n} รายการ · ${money(t.qty)} ห่อ · ก่อนลด <b>${money(t.sub)}฿</b>`
+    + (t.disc ? ` · ส่วนลด ${money(t.disc)}฿` : '')
+    + ` · <b>สุทธิ ${money(t.net)}฿</b>`;
+}
 function orderForm(o, presetShop) {
   o = o || {};
+  if (!S.draft) S.draft = newOrderDraft(o);
+  const d = S.draft;
   const shops = S.data.shops.slice().sort((x, y) => String(x.name).localeCompare(String(y.name)));
+  const prods = (S.data.products || []).filter((p) => String(p.status || 'active') !== 'inactive');
+  const lineHtml = (it, i) => {
+    const pr = productById(it.product_id) || {};
+    const price = pr.price_dealer != null ? num(pr.price_dealer) : 0;
+    return `<div class="oline">
+      <div class="row">
+        <select data-f="pid" style="flex:1">
+          <option value="">— เลือกสินค้า —</option>
+          ${prods.map((p) => `<option value="${p.product_id}" ${p.product_id === it.product_id ? 'selected' : ''}>${esc(p.name)}${p.weight_g ? ' · ' + money(p.weight_g) + 'ก.' : ''}</option>`).join('')}
+        </select>
+        <button class="btn mini ghost" style="width:auto" data-act="oDelLine" data-i="${i}">✕</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input data-f="qty" inputmode="decimal" placeholder="จำนวน" value="${esc(it.qty === '' ? '' : it.qty)}" style="flex:1">
+        <input data-f="price" inputmode="decimal" placeholder="ราคา/หน่วย" value="${esc(it.unit_price === '' ? '' : it.unit_price)}" style="flex:1">
+        <label style="display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap"><input type="checkbox" data-f="free" ${it.free ? 'checked' : ''} style="width:auto">แถม</label>
+      </div>
+      ${pr.name ? `<div class="hint" style="margin-top:2px">ราคาปกติ ${money(price)}฿ / ห่อ${num(it.unit_price) && num(it.unit_price) !== price ? ' · <b style="color:var(--amber)">ราคาพิเศษ</b>' : ''}</div>` : ''}
+    </div>`;
+  };
   return `
+  <div id="oform">
   <div class="h"><b>${o.order_id ? 'แก้ไขออเดอร์' : 'บันทึกออเดอร์'}</b><button class="x" data-act="close">✕</button></div>
   <label>ร้าน *</label>
   <select id="o_shop">${shops.map((s) => `<option value="${s.shop_id}" ${(o.shop_id || presetShop) === s.shop_id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
   <div class="grid2">
     <div><label>วันที่</label><input id="o_date" type="date" value="${esc(o.order_date || today())}"></div>
-    <div><label>จำนวน (ก้อน)</label><input id="o_qty" inputmode="numeric" value="${esc(o.qty || '')}"></div>
   </div>
-  <label>ยอดเงิน (บาท)</label><input id="o_amount" inputmode="decimal" value="${esc(o.amount || '')}">
+  <h3 style="font-size:13px;margin:14px 0 4px">รายการสินค้า</h3>
+  <div id="olines">${(d.items && d.items.length ? d.items.map(lineHtml).join('') : '<div class="hint">ยังไม่มีรายการ — กด “+ เพิ่มสินค้า”</div>')}</div>
+  <button class="btn ghost" style="margin-top:6px" data-act="oAddLine">+ เพิ่มสินค้า</button>
+  <div id="otot" class="hint" style="margin:10px 0 4px">${oTotalsText(d)}</div>
+  <label>ส่วนลดท้ายบิล (บาท)</label>
+  <input id="o_disc" inputmode="decimal" placeholder="0" value="${esc(d.discount === '' ? '' : d.discount)}">
   <label>หมายเหตุ</label><input id="o_note" value="${esc(o.note || '')}">
   <div class="f">
-    ${o.order_id ? '<button class="btn danger" data-act="delOrder" data-id="' + o.order_id + '">ลบ</button>' : ''}
+    ${o.order_id ? '<button class="btn danger" data-act="delOrder" data-id="' + o.order_id + '">ลบออเดอร์</button>' : ''}
     <button class="btn" data-act="saveOrder" data-id="${o.order_id || ''}">บันทึก</button>
+  </div>
   </div>`;
 }
 
@@ -774,28 +856,64 @@ const ACT = {
   },
   week: (el) => { S.weekOff += Number(el.dataset.d); render(); },
 
-  addOrder: () => openSheet(orderForm(null, null)),
-  editOrder: (el) => openSheet(orderForm(S.data.orders.find((o) => o.order_id === el.dataset.id))),
+  addOrder: () => { S.draft = newOrderDraft(null); openSheet(orderForm(null, null)); },
+  editOrder: (el) => {
+    const o = S.data.orders.find((x) => x.order_id === el.dataset.id);
+    S.draft = newOrderDraft(o); openSheet(orderForm(o));
+  },
+  oAddLine: () => {
+    oSyncDraft();
+    S.draft.items.push({ product_id: '', qty: 1, unit_price: '', free: false });
+    openSheet(orderForm(S.draft.order));
+  },
+  oDelLine: (el) => {
+    oSyncDraft();
+    S.draft.items.splice(Number(el.dataset.i), 1);
+    openSheet(orderForm(S.draft.order));
+  },
   saveOrder: async (el) => {
+    oSyncDraft();
     const g = (id) => ($('#' + id) ? $('#' + id).value : '');
     const shopId = g('o_shop'); if (!shopId) return toast('ยังไม่มีร้านให้เลือก');
+    const d = S.draft || { items: [], discount: 0 };
+    const lines = (d.items || []).filter((it) => it.product_id && num(it.qty) > 0);
+    if (!lines.length) return toast('เพิ่มสินค้าอย่างน้อย 1 รายการ');
     const existing = el.dataset.id ? S.data.orders.find((o) => o.order_id === el.dataset.id) : null;
     const seq = existing ? existing.seq : (ordersOf(shopId).length + 1);
+    const orderId = el.dataset.id || (PREFIX.orders + '_' + Date.now().toString(36));
+    let sub = 0, qty = 0;
+    lines.forEach((it) => { if (!it.free) sub += num(it.qty) * num(it.unit_price); qty += num(it.qty); });
+    const disc = num(d.discount);
+    const net = Math.max(0, sub - disc);
     const row = {
-      order_id: el.dataset.id || '',
-      shop_id: shopId, order_date: g('o_date'), seq,
-      qty: Number(g('o_qty') || 0), amount: Number(g('o_amount') || 0),
+      order_id: orderId, shop_id: shopId, order_date: g('o_date'), seq,
+      qty: qty, subtotal: sub, discount_bill: disc, amount: net,
       note: g('o_note').trim(), by: S.user
     };
-    if (!row.order_id) row.order_id = PREFIX.orders + '_' + Date.now().toString(36);
-    closeSheet();
-    await commit([{ table: 'orders', action: 'upsert', row }]);
+    const ops = [{ table: 'orders', action: 'upsert', row: row }];
+    (S.data.order_items || []).filter((i) => i.order_id === orderId)
+      .forEach((i) => ops.push({ table: 'order_items', action: 'delete', id: i.order_item_id }));
+    lines.forEach((it, idx) => {
+      const p = productById(it.product_id) || {};
+      ops.push({ table: 'order_items', action: 'upsert', row: {
+        order_item_id: PREFIX.order_items + '_' + Date.now().toString(36) + idx + Math.random().toString(36).slice(2, 5),
+        order_id: orderId, product_id: it.product_id, name: p.name || '',
+        qty: num(it.qty), list_price: num(p.price_dealer),
+        unit_price: it.free ? 0 : num(it.unit_price), is_free: it.free ? 'true' : 'false',
+        amount: it.free ? 0 : num(it.qty) * num(it.unit_price), note: '', by: S.user
+      }});
+    });
+    closeSheet(); S.draft = null;
+    await commit(ops);
     toast('บันทึกออเดอร์ครั้งที่ ' + seq);
   },
   delOrder: async (el) => {
     if (!confirm('ลบออเดอร์นี้?')) return;
-    closeSheet();
-    await commit([{ table: 'orders', action: 'delete', id: el.dataset.id }]);
+    const ops = [{ table: 'orders', action: 'delete', id: el.dataset.id }];
+    (S.data.order_items || []).filter((i) => i.order_id === el.dataset.id)
+      .forEach((i) => ops.push({ table: 'order_items', action: 'delete', id: i.order_item_id }));
+    closeSheet(); S.draft = null;
+    await commit(ops);
   },
 
   visitShop: (el) => openSheet(visitForm(el.dataset.id)),
@@ -863,6 +981,11 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('input', (e) => {
   const el = e.target;
+  if (el.closest && el.closest('#oform')) {
+    oSyncDraft();
+    const t = $('#otot'); if (t) t.innerHTML = oTotalsText(S.draft);
+    return;
+  }
   if (!el.dataset) return;
   if (el.dataset.act === 'search') { S.filter.q = el.value; render();
     const again = $('input[data-act="search"]'); if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); } }
@@ -891,6 +1014,20 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const el = e.target;
+  if (el.closest && el.closest('#oform')) {
+    if (el.matches && el.matches('#olines [data-f="pid"]')) {
+      const div = el.closest('.oline');
+      const p = productById(el.value) || {};
+      const price = div ? div.querySelector('[data-f="price"]') : null;
+      if (price) price.value = (p.price_dealer != null && p.price_dealer !== '') ? p.price_dealer : '';
+      oSyncDraft();
+      openSheet(orderForm(S.draft.order));
+      return;
+    }
+    oSyncDraft();
+    const t = $('#otot'); if (t) t.innerHTML = oTotalsText(S.draft);
+    return;
+  }
   if (el.dataset.act === 'fzone') { S.filter.zone = el.value; render(); }
   if (el.dataset.act === 'fstat') { S.filter.status = el.value; render(); }
   if (el.dataset.act === 'fcat') { S.filter.pcat = el.value; render(); }
